@@ -248,7 +248,7 @@ Apple 私有 CA "Apple Server Authentication CA"（不在 Windows/精简 Linux �
   截图（需 server-owned tunnel）；不指定时保持 DVT 单屏路径。
 - `hid tap|swipe|button|key`（c584042，rust 扩展命令；go-ios 同为库能力无 CLI）：CoreDevice
   `hid.indigo` 合成输入。认证门槛：设备仅在 displayservice 媒体流活跃时路由合成事件，
-  否则静默丢弃（与 go-ios 一致，结果带警告）。
+  否则静默丢弃（与 go-ios 一致，结果带警告）。**后续扩展见「ce32dae 同步」节。**
 - `kill --watch <target>...`（5f16b28 WatchKill）：notifications 流任务命中目标进入
   Running 时在同一 DVT 连接的 processControl 通道秒杀，事件行携带 `watchKill` 状态。
 - `display start [--display-id=N] [--receiver-port=P]`（7e82aa2，rust 扩展命令）：server
@@ -265,6 +265,52 @@ Apple 私有 CA "Apple Server Authentication CA"（不在 Windows/精简 Linux �
   校验）执行至 **TSS `Cryptex1,Ticket` 请求到达 Apple**（identity 匹配 0xFF10、摘要、
   nonce 全部通过）——Apple 按版本资格拒绝（STATUS=94，旧 cryptex 对新 OS 不 eligible），
   回退 personalized 成功挂载。27A5194q 世代 cryptex 资产需 Xcode 资产管线获取。
+
+## 新增：go-ios ce32dae 同步（2026-12-02）
+
+参考基线推进到 `main-Attect-dev@5dd9db9`（合并上游至 `ce32dae`：HID 边缘手势/按键/方向/
+铰链、SpringBoard 未识别图标、本地 DDI 世代闸门、版本横幅）。按需落地如下。
+
+**E. HID 遥控扩展（`hid` 命令，rust 扩展入口）**
+- 边缘手势（63c0d57）：`hid tap/swipe --edge=none|top|left|bottom|right`。digitizer 事件
+  Start/Position/End 全程携带 edge，只有边缘起手的滑动才能触发系统手势。vendored
+  `send_digitizer` 原本就有 edge 字段，本次只把 CLI 暴露出来。
+- 硬件按键（794aab7）：`hid button <home|volumeup|volumedown|lock|cameracontrol|action>`
+  按 go-ios 的 usage page/code 与默认按住时长发送（1 ms / 250 ms / 250 ms / 250 ms /
+  250 ms / 1 s），`--hold=<ms>` 覆盖；保留 `hid button <usage-page> <usage-code>` 原始用法。
+  `hid muteswitch <ring|silent> [--hold-ms=<ms>]` 用同一 `IndigoButtonEvent` 发位置 1/2；位置
+  属于连接，命令返回后回到物理拨片（server 不阻塞，用 `--hold-ms` 延长）。
+- 方向（99f98ba）：`hid orientation [name] [--unstick]`。非折叠机走 `devicecontrol` 的
+  `changeOrientation` 绝对请求并核对 `currentDeviceNonFlatOrientation`；折叠机走
+  virtualization `orientation-picker-control`（`landscape-left`/`pud` 等取值），设备不应答。
+- 铰链（e84d35a/ce32dae）：`hid hinge [<degrees>|close|halfopen|open]` 设置走 vendor defined
+  `hinge-slider-control`（0–180°）；不带参数时回读——`deviceinfo` `monitormotion` 的
+  `streamhingeangle` 侧信道（50 ms 更新、5 秒超时），取 `mechanicalAngle` 并用在用屏校验
+  （`hinge_angle_in_use`：内屏 >90°、外屏 <130° 才采用读数，否则取该屏区间端点）。
+  `--unstick` 先向 `universalhidservice` 发空 virtualization 报告（service `0x500`），再按
+  校验后的角度设置铰链，保持铰链与在用屏不变。
+- 折叠判定：deviceinfo `getdisplayinfo` 的内建屏数量 >1（`external=false`）。`info display`
+  与 HID 共用同一 helper，行为不变。
+- 新增 RSD 服务：`com.apple.coredevice.devicecontrol`、
+  `com.apple.coredevice.hid.universalhidservice`。
+
+**F. 本地 DDI 世代闸门（6dde626）**
+- `find_best_personalized_ddi` 增加 `device_os_major`：`ddi-*` 世代取 `ProductBuildVersion`
+  前导数字（`27A5194d` → 27），新于设备 OS 主版本的候选跳过——旧设备会拒绝新世代 cryptex。
+  未知世代按兼容处理，0（未知 OS）不过滤。`image auto` 与 cryptex 挂载路径都传入设备
+  主版本，结构化错误说明跳过原因；显式 `--path` 仍只由 identity 校验把关。
+- 单测覆盖：17/27 世代并存时 iOS 18 选 17、iOS 27 选 27；只有新世代镜像时旧设备无候选。
+
+**未同步项**
+- SpringBoard 未识别图标（eb3db0f/d2226da，`PlaceholderIcon`/`UnknownIcon`）：go-ios 的
+  typed icon 解码器需要它；rust 的 `get-icon-layout` 原样透传 plist JSON、不做 icon 结构
+  建模，不会因新图标形状解码失败，因此无需引入。
+- 版本横幅 `nk-20261201`：go-ios 构建元数据，与 rust 版本无关。
+
+**验证状态**：HID 新子命令（edge/button/muteswitch/orientation/hinge/`--unstick`）为
+offline-tested——payload 编码、方向名映射、铰链校验与 DDI 世代选择有单测；**真机（普通
+iOS 27 设备与折叠机 iPhone Duo）未验证**。铰链回读依赖 `streamhingeangle` 侧信道，需在
+折叠机上确认首帧即角度、连接关闭不残留。
 
 ## 已知协议限制
 

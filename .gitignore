@@ -20,4 +20,5 @@ Thumbs.db
 /selfIdentity.plist
 # 本机工具目录与 vendored 测试副产物
 /.zcode/
+/.workbuddy-ai/
 /vendor/*/Cargo.lock

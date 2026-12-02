@@ -446,10 +446,23 @@ pub(crate) fn load_personalized_ddi(
     })
 }
 
+/// personalized DDI 的世代：`ProductBuildVersion` 的前导数字就是它所属的 iOS 主
+/// 版本训练（`27A5194d` → 27、`17E5179g` → 17、`15F31d` → 15）。Apple 按年份编号
+/// 的 build 训练与设备报告的 OS 主版本一致，因此可直接比较。没有可用前导数字时
+/// 返回 `None`（按兼容处理，保留手工放置镜像的历史行为）。
+fn ddi_era(build: &str) -> Option<u64> {
+    let digits = build.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    build[..digits].parse::<u64>().ok().filter(|era| *era > 0)
+}
+
 pub(crate) fn find_best_personalized_ddi(
     base_dir: &Path,
     board_id: u64,
     chip_id: u64,
+    device_os_major: u64,
 ) -> CoreResult<Option<PersonalizedDdi>> {
     let entries = match fs::read_dir(base_dir) {
         Ok(entries) => entries,
@@ -473,6 +486,19 @@ pub(crate) fn find_best_personalized_ddi(
                 continue;
             }
         };
+        // 同步 go-ios `6dde626`（世代闸门）：设备拒绝为更新世代构建的 cryptex
+        // （iOS 27 世代的 ddi-27A5194d 被 chip 匹配到 iOS 18.2.1 设备后挂载失败），
+        // 更新世代的候选只留给它们对应的新设备。device_os_major 为 0（未知）时不过滤。
+        let era = ddi_era(&candidate.build_version);
+        if device_os_major > 0 && era.is_some_and(|era| era > device_os_major) {
+            debug!(
+                path = %candidate.restore_dir.display(),
+                ?era,
+                device_os_major,
+                "skipping a local DDI built for a newer iOS train"
+            );
+            continue;
+        }
         let replace = best.as_ref().is_none_or(|current| {
             match compare_build_versions(&candidate.build_version, &current.build_version) {
                 Ordering::Greater => true,
@@ -931,11 +957,76 @@ mod tests {
         let expected = write_ddi(directory.path(), "ddi-23F84", Some("23F84"), "0x10", "0x20");
         write_ddi(directory.path(), "ddi-24A1", Some("24A1"), "0x99", "0x20");
 
-        let selected = find_best_personalized_ddi(directory.path(), 0x10, 0x20)
+        let selected = find_best_personalized_ddi(directory.path(), 0x10, 0x20, 26)
             .unwrap()
             .unwrap();
         assert_eq!(selected.restore_dir, expected);
         assert_eq!(selected.build_version, "23F84");
+    }
+
+    #[test]
+    fn ddi_era_reads_the_leading_build_digits() {
+        assert_eq!(ddi_era("27A5194d"), Some(27));
+        assert_eq!(ddi_era("17E5179g"), Some(17));
+        assert_eq!(ddi_era("15F31d"), Some(15));
+        assert_eq!(ddi_era("A123"), None);
+        assert_eq!(ddi_era(""), None);
+        assert_eq!(ddi_era("0A1"), None);
+    }
+
+    #[test]
+    fn local_ddi_selection_skips_images_built_for_a_newer_ios_train() {
+        let directory = tempfile::tempdir().unwrap();
+        let older_era = write_ddi(
+            directory.path(),
+            "ddi-17E5179g",
+            Some("17E5179g"),
+            "0x10",
+            "0x20",
+        );
+        let newer_era = write_ddi(
+            directory.path(),
+            "ddi-27A5194d",
+            Some("27A5194d"),
+            "0x10",
+            "0x20",
+        );
+
+        // iOS 18 设备只能拿到 17 世代镜像：27 世代镜像被世代闸门挡掉。
+        let selected = find_best_personalized_ddi(directory.path(), 0x10, 0x20, 18)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.restore_dir, older_era);
+
+        // iOS 27 设备选更新的 27 世代镜像。
+        let selected = find_best_personalized_ddi(directory.path(), 0x10, 0x20, 27)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.restore_dir, newer_era);
+    }
+
+    #[test]
+    fn a_newer_era_image_alone_leaves_an_older_device_without_a_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        write_ddi(
+            directory.path(),
+            "ddi-27A5194d",
+            Some("27A5194d"),
+            "0x10",
+            "0x20",
+        );
+
+        assert!(
+            find_best_personalized_ddi(directory.path(), 0x10, 0x20, 18)
+                .unwrap()
+                .is_none()
+        );
+        // 未知 OS 主版本（0）不过滤，保留历史行为。
+        assert!(
+            find_best_personalized_ddi(directory.path(), 0x10, 0x20, 0)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

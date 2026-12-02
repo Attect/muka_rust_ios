@@ -556,6 +556,43 @@ control service connect、XPC handshake、session/list 与 data connect 均有 1
 下载或回退到固定 personalized DDI。`image mount` 在 iOS 17+ 也会先校验显式 Restore 目录是否包含当前设备 identity，
 再优先复用设备已有 personalization manifest，必要时请求 Apple TSS。
 
+本地候选还带世代闸门（go-ios `6dde626`）：`ddi-*` 的世代取自 `ProductBuildVersion` 前导数字
+（`27A5194d` → 27），世代新于设备 OS 主版本的候选不参与选择——旧设备会拒绝新世代 cryptex
+（iOS 27 世代镜像被 chip 匹配到 iOS 18 设备后挂载失败）。新世代镜像留在 basedir 供新设备使用；
+无法解析世代的镜像按兼容处理。显式 `image mount --path` 不走该过滤，仍由 identity 校验把关。
+
+## HID 合成输入
+
+```powershell
+ios hid tap <x> <y> [--display=<n>] [--edge=none|top|left|bottom|right]
+ios hid swipe <x1> <y1> <x2> <y2> [--steps=<n>] [--display=<n>] [--edge=...]
+ios hid button <home|volumeup|volumedown|lock|cameracontrol|action> [--hold=<ms>]
+ios hid button <usage-page> <usage-code> [--hold=<ms>]
+ios hid muteswitch <ring|silent> [--hold-ms=<ms>]
+ios hid key <usage-code>
+ios hid orientation [portrait|landscapeleft|portraitupsidedown|landscaperight] [--unstick]
+ios hid hinge [<degrees>|close|halfopen|open]
+```
+
+所有 HID 命令都要求 server-owned userspace tunnel，且设备已挂载开发者磁盘（iOS 27+）。
+认证门槛：设备只在 displayservice 媒体流活跃期间把合成事件路由为真实输入，否则静默丢弃
+（Xcode 打开的流也算），因此发送成功不等于已生效，结果带相应 warning。
+
+- `--edge` 标记触点从哪条屏幕边缘进入，只有边缘起手的滑动才能触发系统手势（回主屏、
+  控制中心/通知中心、返回）；普通触摸带 edge 也只会当作普通触摸。坐标是显示像素空间。
+- `button` 的命名按键按 go-ios 的 usage page/code 与默认按住时长发送（主屏 1 ms、音量/锁屏/
+  相机控制 250 ms、操作按钮 1 s）；`--hold` 覆盖按住时长。保留原始 usage 用法。
+- `muteswitch` 的开关位置属于连接本身，命令返回后设备重新以物理拨片为准；`--hold-ms` 在命令
+  内保持连接以延长位置（不阻塞 server）。
+- `orientation` 在非折叠机上走 `devicecontrol` 的绝对方向请求并核对设备回报；折叠机走
+  virtualization 的 `orientation-picker-control`，设备不应答也不回报上次设置。`--unstick`
+  只对折叠机有效：重启后方向选择器在收到空 virtualization 报告并设置一次铰链前不起作用，
+  该选项把铰链设成设备当前依据的角度（读数与在用屏校验后），保持铰链与在用屏不变。
+- `hinge` 不带角度时回读当前铰链角度（`deviceinfo` 的 `monitormotion` 侧信道，5 秒超时），
+  读数按在用屏校验：手工折叠后传感器会继续抖动，读数与在用屏不符时取该屏区间端点
+  （内屏 180°、外屏 0°）。设置角度接受 0–180 的数字或 `close`/`halfopen`/`open`。
+  非折叠机返回结构化 `invalid_request`。
+
 iOS 17 以下的 `image auto` 按 go-ios 版本表选择不高于设备 ProductVersion 的最新 DDI，从
 `mspvirajpatel/Xcode_Developer_Disk_Images` 的 raw GitHub 路径下载 image/signature，并缓存到
 `<basedir>/<image-version>/`。兼容读取 go-ios 的短版本目录和带 build label 目录。HTTP connect/总时限

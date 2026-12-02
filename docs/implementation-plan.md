@@ -20,7 +20,7 @@
 
 | 阶段 | 状态 | 当前证据/剩余工作 |
 |---|---|---|
-| P0 参考审计 | complete | 基线推进到 go-ios `main-Attect-dev@65bbc9f`（合并上游至 `6910f3b`，约 76 个上游提交 + fork 3172596/505b391，2026-11-10 按批次 A–D 同步）：already-mounted 幂等、隧道拨号 15s 超时、探针迟滞、syslog vis、vendor 加固包、RSD host announce 重构（回显 flags/每隧道一次/重试安全）、cryptexd 挂载体系 + 引用式文件流 + ensure-mounted 幂等、JUnit 输出、sysmontap v1 帧、多显示器截图、HID、kill --watch（详见 feature-matrix「65bbc9f 同步」节与 vendor `RUST_IOS_PATCHES.md` 第 7–11 条）；iOS 27/新设备真机回归与 display 媒体流 server 任务待做 |
+| P0 参考审计 | complete | 基线推进到 go-ios `main-Attect-dev@5dd9db9`（合并上游至 `ce32dae`，2026-12-02 按 E–F 同步）：在 65bbc9f 批次 A–D 之上补齐 HID 边缘手势、命名按键/静音开关、方向（devicecontrol + 折叠机选择器）、铰链设置与回读（`streamhingeangle` 侧信道 + 在用屏校验）、`--unstick`，以及本地 DDI 世代闸门（详见 feature-matrix「ce32dae 同步」节）；HID 新子命令真机（含折叠机）待验证。65bbc9f 批次含 already-mounted 幂等、隧道拨号 15s 超时、探针迟滞、syslog vis、vendor 加固包、RSD host announce 重构（回显 flags/每隧道一次/重试安全）、cryptexd 挂载体系 + 引用式文件流 + ensure-mounted 幂等、JUnit 输出、sysmontap v1 帧、多显示器截图、HID、kill --watch（vendor `RUST_IOS_PATCHES.md` 第 7–11 条）；iOS 27/新设备真机回归与 display 媒体流 server 任务待做 |
 | P1 workspace/IPC | complete | protocol 1.20、codec/auth/request ID、typed OsTrace options、交互 task input、client-owned lease、WDA event、XCTest unit/filter/shared RSD/junit-output、Windows kernel tunnel 与 dproxy capability 测试 |
 | P2 server 生命周期 | complete on Windows | detached spawn、lock、强杀恢复进程测试 |
 | P3 backend/usbmuxd | complete for Windows | mock/replay/recording 完成；Windows list/info 只读通过；2026-08-07 pnputil 恢复枚举后 iOS 26 回归通过 |

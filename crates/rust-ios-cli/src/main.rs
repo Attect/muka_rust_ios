@@ -376,6 +376,10 @@ fn print_legacy_command_help(command: &str) {
             "ios get-wallpaper [--output=<file>] [options]",
             "Save the home screen wallpaper preview.",
         ),
+        "hid" => (
+            "ios hid (tap <x> <y> | swipe <x1> <y1> <x2> <y2> | button <home|volumeup|volumedown|lock|cameracontrol|action> | muteswitch <ring|silent> | key <usage-code> | orientation [portrait|landscapeleft|portraitupsidedown|landscaperight] | hinge [<degrees>|close|halfopen|open]) [--edge=none|top|left|bottom|right] [--display=<n>] [--hold=<ms>] [--hold-ms=<ms>] [--unstick] [options]",
+            "Inject touches, press buttons, turn or fold the device over CoreDevice HID (iOS 27+, mounted DDI, active display stream).",
+        ),
         "image" => (
             "ios image (auto [--basedir=<dir>] | list | mount --path=<image> | unmount) [options]",
             "Manage Developer Disk Images.",

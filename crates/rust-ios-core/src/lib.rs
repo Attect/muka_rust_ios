@@ -18,6 +18,8 @@ mod dproxy;
 mod error;
 mod file;
 mod forward;
+#[cfg(feature = "real-device")]
+mod hid;
 mod host;
 mod management;
 #[cfg(feature = "real-device")]

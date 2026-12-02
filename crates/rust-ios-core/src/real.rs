@@ -3947,42 +3947,13 @@ fn command_uses_shared_rsd(invocation: &CommandInvocation) -> bool {
 }
 
 async fn command_display_info(tunnel: Option<&dyn UserSpaceTunnel>) -> CoreResult<Value> {
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
     let tunnel = tunnel.ok_or_else(|| {
         CoreError::DeviceUnavailable(
             "info display requires a running server-owned userspace tunnel; run tunnel start --userspace"
                 .into(),
         )
     })?;
-    tunnel
-        .ensure_rsd_service(RsdServiceKind::DeviceInfo)
-        .await?;
-    let stream = tokio::time::timeout(
-        TIMEOUT,
-        tunnel.connect_rsd_service(RsdServiceKind::DeviceInfo),
-    )
-    .await
-    .map_err(|_| {
-        CoreError::Timeout("info display timed out connecting deviceinfo service".into())
-    })??;
-    let mut client = tokio::time::timeout(
-        TIMEOUT,
-        ios_device_core::deviceinfo::DeviceInfoClient::connect_stream(
-            stream,
-            uuid::Uuid::new_v4().to_string(),
-        ),
-    )
-    .await
-    .map_err(|_| CoreError::Timeout("info display timed out during XPC handshake".into()))?
-    .map_err(|error| {
-        CoreError::DeviceUnavailable(format!("info display XPC handshake failed: {error}"))
-    })?;
-    let output = tokio::time::timeout(TIMEOUT, client.get_display_info())
-        .await
-        .map_err(|_| CoreError::Timeout("info display request timed out".into()))?
-        .map_err(|error| CoreError::Backend(format!("info display request failed: {error}")))?;
-    plist_json(ios_device_core::deviceinfo::xpc_value_to_plist(&output))
+    plist_json(crate::hid::device_display_info(tunnel).await?)
 }
 
 async fn command_ip(
@@ -4828,7 +4799,16 @@ async fn command_image(
             let cryptex_result = if let Some(tunnel) = tunnel
                 && crate::cryptex::supports_cryptex_ddi(tunnel).await
             {
-                match command_image_cryptex(tunnel, invocation, action, board_id, chip_id).await {
+                match command_image_cryptex(
+                    tunnel,
+                    invocation,
+                    action,
+                    board_id,
+                    chip_id,
+                    u64::from(major_version),
+                )
+                .await
+                {
                     Ok(value) => Ok(value),
                     Err(error) => {
                         cryptex_fallback_warning =
@@ -4857,12 +4837,13 @@ async fn command_image(
                     &option_value(&invocation.argv, "--basedir")
                         .unwrap_or_else(|| "./devimages".into()),
                 );
-                find_best_personalized_ddi(&base_dir, board_id, chip_id)?.ok_or_else(|| {
-                    CoreError::InvalidArgument(format!(
-                        "no compatible personalized Developer Disk Image under {}; expected ddi-*/Restore with a BuildIdentity for BoardId 0x{board_id:x} and ChipID 0x{chip_id:x}",
-                        base_dir.display()
-                    ))
-                })?
+                find_best_personalized_ddi(&base_dir, board_id, chip_id, u64::from(major_version))?
+                    .ok_or_else(|| {
+                        CoreError::InvalidArgument(format!(
+                            "no compatible personalized Developer Disk Image under {}; expected ddi-*/Restore with a BuildIdentity for BoardId 0x{board_id:x} and ChipID 0x{chip_id:x} (a ddi-* built for a newer iOS train than {major_version} is skipped)",
+                            base_dir.display()
+                        ))
+                    })?
             } else {
                 let raw_path = option_value(&invocation.argv, "--path").ok_or_else(|| {
                     CoreError::InvalidArgument("image mount requires --path".into())
@@ -4975,12 +4956,19 @@ async fn command_image(
     }
 }
 
-/// CoreDevice HID 合成输入（同步 go-ios `c584042`，rust 扩展命令；go-ios 同样只
-/// 提供库能力）。子命令：
-/// - `hid tap <x> <y> [--display=<n>]`：像素坐标单点触摸；
-/// - `hid swipe <x1> <y1> <x2> <y2> [--steps=<n>] [--display=<n>]`：路径滑动；
-/// - `hid button <usage-page> <usage-code>`：硬件按键（Down+Up）；
-/// - `hid key <usage-code>`：键盘键（HID Keyboard/Keypad 页，Down+Up）。
+/// CoreDevice HID 遥控（同步 go-ios `c584042`/`63c0d57`/`794aab7`/`99f98ba`/
+/// `e84d35a`/`ce32dae`，rust 扩展命令；go-ios 同样只提供库能力）。子命令：
+/// - `hid tap <x> <y> [--display=<n>] [--edge=none|top|left|bottom|right]`：单点触摸；
+/// - `hid swipe <x1> <y1> <x2> <y2> [--steps=<n>] [--display=<n>] [--edge=...]`：路径滑动；
+/// - `hid button <home|volumeup|volumedown|lock|cameracontrol|action> [--hold=<ms>]`，
+///   或保留 `hid button <usage-page> <usage-code> [--hold=<ms>]` 原始用法；
+/// - `hid muteswitch [--silent] [--hold-ms=<ms>]`：拨动静音开关（位置随连接保持）；
+/// - `hid key <usage-code>`：键盘键（HID Keyboard/Keypad 页，Down+Up）；
+/// - `hid orientation [portrait|landscapeleft|portraitupsidedown|landscaperight] [--unstick]`；
+/// - `hid hinge [<degrees>|close|halfopen|open]`：不带角度时回读当前铰链角度。
+///
+/// `--edge` 只有从屏幕边缘起手的滑动才会被 iOS 识别为系统手势（回主屏、控制中心/
+/// 通知中心、返回）；普通触摸带边缘也只会当作普通触摸。
 ///
 /// 认证门槛（与 go-ios vendored hid.rs 文档一致）：设备只在 displayservice 媒体
 /// 流活跃期间把合成事件路由为真实输入，否则静默丢弃（Xcode 打开的流也算）。
@@ -4990,21 +4978,20 @@ async fn command_hid(
     tunnel: Option<&dyn UserSpaceTunnel>,
     warnings: &mut Vec<String>,
 ) -> CoreResult<Value> {
+    use crate::hid::{Button, Orientation, hinge_preset, parse_edge};
+
     let tunnel = tunnel.ok_or_else(|| {
         CoreError::DeviceUnavailable(
             "hid requires a running server-owned userspace tunnel; run tunnel start --userspace"
                 .into(),
         )
     })?;
-    let action =
-        invocation.argv.get(1).map(String::as_str).ok_or_else(|| {
-            CoreError::InvalidArgument("hid requires tap|swipe|button|key".into())
-        })?;
-    let io = tunnel.connect_rsd_service(RsdServiceKind::Hid).await?;
-    let socket: Box<dyn idevice::ReadWrite> = Box::new(IdeviceSharedRsdSocket(io));
-    let mut client = idevice::services::core_device::IndigoHidClient::from_stream(socket)
-        .await
-        .map_err(map_device_error)?;
+    let action = invocation.argv.get(1).map(String::as_str).ok_or_else(|| {
+        CoreError::InvalidArgument(
+            "hid requires tap|swipe|button|muteswitch|key|orientation|hinge".into(),
+        )
+    })?;
+    let mut client = crate::hid::connect_indigo(tunnel).await?;
     warnings.push(
         "HID events only take effect while a displayservice media stream is active on the device; without it they are silently dropped".into(),
     );
@@ -5028,17 +5015,46 @@ async fn command_hid(
             None => Ok(idevice::services::core_device::DigitizerTarget::MainScreen),
         }
     };
+    let edge = || -> CoreResult<idevice::services::core_device::DigitizerEdge> {
+        match option_value(&invocation.argv, "--edge") {
+            Some(value) => parse_edge(&value).ok_or_else(|| {
+                CoreError::InvalidArgument(format!(
+                    "unknown edge {value:?}; expected none|top|left|bottom|right"
+                ))
+            }),
+            None => Ok(idevice::services::core_device::DigitizerEdge::None),
+        }
+    };
+    let hold_argument = || -> CoreResult<Option<Duration>> {
+        match option_value(&invocation.argv, "--hold") {
+            Some(value) => {
+                let millis = value.parse::<u64>().map_err(|_| {
+                    CoreError::InvalidArgument(format!(
+                        "--hold expects a positive number of milliseconds, got {value:?}"
+                    ))
+                })?;
+                if millis == 0 {
+                    return Err(CoreError::InvalidArgument(
+                        "--hold expects a positive number of milliseconds".into(),
+                    ));
+                }
+                Ok(Some(Duration::from_millis(millis)))
+            }
+            None => Ok(None),
+        }
+    };
     match action {
         "tap" => {
             let x = positional(2)?;
             let y = positional(3)?;
             let target = display_target()?;
+            let edge = edge()?;
             client
                 .send_digitizer(
                     (x, y),
                     None,
                     idevice::services::core_device::DigitizerEventType::Start,
-                    idevice::services::core_device::DigitizerEdge::None,
+                    edge,
                     target,
                 )
                 .await
@@ -5049,12 +5065,17 @@ async fn command_hid(
                     (x, y),
                     None,
                     idevice::services::core_device::DigitizerEventType::End,
-                    idevice::services::core_device::DigitizerEdge::None,
+                    edge,
                     target,
                 )
                 .await
                 .map_err(map_device_error)?;
-            Ok(json!({ "action": "tap", "x": x, "y": y }))
+            Ok(json!({
+                "action": "tap",
+                "x": x,
+                "y": y,
+                "edge": crate::hid::edge_name(edge),
+            }))
         }
         "swipe" => {
             let x1 = positional(2)?;
@@ -5066,12 +5087,13 @@ async fn command_hid(
                 .filter(|value| *value >= 2)
                 .unwrap_or(8);
             let target = display_target()?;
+            let edge = edge()?;
             client
                 .send_digitizer(
                     (x1, y1),
                     None,
                     idevice::services::core_device::DigitizerEventType::Start,
-                    idevice::services::core_device::DigitizerEdge::None,
+                    edge,
                     target,
                 )
                 .await
@@ -5086,7 +5108,7 @@ async fn command_hid(
                         (x, y),
                         None,
                         idevice::services::core_device::DigitizerEventType::Position,
-                        idevice::services::core_device::DigitizerEdge::None,
+                        edge,
                         target,
                     )
                     .await
@@ -5098,7 +5120,7 @@ async fn command_hid(
                     (x2, y2),
                     None,
                     idevice::services::core_device::DigitizerEventType::End,
-                    idevice::services::core_device::DigitizerEdge::None,
+                    edge,
                     target,
                 )
                 .await
@@ -5108,22 +5130,81 @@ async fn command_hid(
                 "from": { "x": x1, "y": y1 },
                 "to": { "x": x2, "y": y2 },
                 "steps": steps,
+                "edge": crate::hid::edge_name(edge),
             }))
         }
         "button" => {
-            use idevice::services::core_device::ButtonState;
-            let usage_page = positional(2)? as u64;
-            let usage_code = positional(3)? as u64;
-            client
-                .send_button(usage_page, usage_code, ButtonState::Down)
-                .await
-                .map_err(map_device_error)?;
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            client
-                .send_button(usage_page, usage_code, ButtonState::Up)
-                .await
-                .map_err(map_device_error)?;
-            Ok(json!({ "action": "button", "usagePage": usage_page, "usageCode": usage_code }))
+            let hold = hold_argument()?;
+            let (usage_page, usage_code, held) = match positional_value(&invocation.argv, 2) {
+                Some(value) if value.parse::<u64>().is_ok() => {
+                    let usage_page = value.parse::<u64>().map_err(|_| {
+                        CoreError::InvalidArgument(format!("{value:?} is not a usage page"))
+                    })?;
+                    let usage_code = positional_value(&invocation.argv, 3)
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .ok_or_else(|| {
+                            CoreError::InvalidArgument(
+                                "hid button with a usage page also needs a usage code".into(),
+                            )
+                        })?;
+                    let held = hold.unwrap_or(Duration::from_millis(30));
+                    crate::hid::press_raw_button(&mut client, usage_page, usage_code, held).await?;
+                    (usage_page, usage_code, held)
+                }
+                Some(value) => {
+                    let button = Button::parse(&value).ok_or_else(|| {
+                        CoreError::InvalidArgument(format!(
+                            "unknown button {value:?}, expected one of {}",
+                            Button::names()
+                        ))
+                    })?;
+                    let held = crate::hid::press_button(&mut client, button, hold).await?;
+                    let (usage_page, usage_code, _) = button.usage();
+                    (usage_page, usage_code, held)
+                }
+                None => {
+                    return Err(CoreError::InvalidArgument(
+                        "hid button requires a button name or a usage page and code".into(),
+                    ));
+                }
+            };
+            Ok(json!({
+                "action": "button",
+                "usagePage": usage_page,
+                "usageCode": usage_code,
+                "holdMs": held.as_millis() as u64,
+            }))
+        }
+        "muteswitch" => {
+            // go-ios CLI 用位置参数 `ring|silent`；`--silent` 是等价的 rust 形式。
+            let silent = match positional_value(&invocation.argv, 2).as_deref() {
+                Some("silent") => true,
+                Some("ring") => false,
+                Some(other) => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unknown mute switch position {other:?}; expected ring or silent"
+                    )));
+                }
+                None => has_flag(&invocation.argv, "--silent"),
+            };
+            let hold_ms = match option_value(&invocation.argv, "--hold-ms") {
+                Some(value) => value.parse::<u64>().map_err(|_| {
+                    CoreError::InvalidArgument(format!(
+                        "--hold-ms expects milliseconds, got {value:?}"
+                    ))
+                })?,
+                None => 0,
+            };
+            crate::hid::set_mute_switch(&mut client, silent, Duration::from_millis(hold_ms))
+                .await?;
+            warnings.push(
+                "the mute switch position only holds while the connection is open; it goes back to the physical switch when this command returns (use --hold-ms to keep it longer)".into(),
+            );
+            Ok(json!({
+                "action": "muteswitch",
+                "position": if silent { "silent" } else { "ring" },
+                "heldMs": hold_ms,
+            }))
         }
         "key" => {
             use idevice::services::core_device::ButtonState;
@@ -5139,8 +5220,66 @@ async fn command_hid(
                 .map_err(map_device_error)?;
             Ok(json!({ "action": "key", "usageCode": usage_code }))
         }
+        "orientation" => {
+            let foldable = crate::hid::is_foldable(tunnel).await?;
+            if has_flag(&invocation.argv, "--unstick") {
+                if !foldable {
+                    return Err(CoreError::InvalidArgument(
+                        "the device does not fold; there is no orientation picker to unstick"
+                            .into(),
+                    ));
+                }
+                let degrees = crate::hid::unstick_orientation(&mut client, tunnel).await?;
+                return Ok(json!({
+                    "action": "orientation",
+                    "unstick": true,
+                    "foldable": true,
+                    "hingeAngle": degrees,
+                }));
+            }
+            let name = positional_value(&invocation.argv, 2).unwrap_or_else(|| "portrait".into());
+            let orientation = Orientation::parse(&name).ok_or_else(|| {
+                CoreError::InvalidArgument(format!(
+                    "unknown orientation {name:?}, expected one of {}",
+                    Orientation::names()
+                ))
+            })?;
+            let reported =
+                crate::hid::set_orientation(&mut client, tunnel, orientation, foldable).await?;
+            Ok(json!({
+                "action": "orientation",
+                "orientation": reported.name(),
+                "foldable": foldable,
+            }))
+        }
+        "hinge" => {
+            if !crate::hid::is_foldable(tunnel).await? {
+                return Err(CoreError::InvalidArgument(
+                    "the device does not fold; it has no hinge angle".into(),
+                ));
+            }
+            let argument = positional_value(&invocation.argv, 2).or_else(|| {
+                ["close", "halfopen", "open"]
+                    .into_iter()
+                    .find(|name| has_flag(&invocation.argv, &format!("--{name}")))
+                    .map(str::to_owned)
+            });
+            let Some(argument) = argument else {
+                let degrees = crate::hid::read_hinge_angle_in_use(tunnel).await?;
+                return Ok(json!({ "action": "hinge", "angle": degrees }));
+            };
+            let degrees = hinge_preset(&argument)
+                .or_else(|| argument.parse::<f64>().ok())
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(format!(
+                        "{argument:?} is not close, halfopen, open or a number of degrees"
+                    ))
+                })?;
+            crate::hid::set_hinge_angle(&mut client, degrees).await?;
+            Ok(json!({ "action": "hinge", "angle": degrees }))
+        }
         _ => Err(CoreError::InvalidArgument(format!(
-            "unknown hid action {action:?}; expected tap|swipe|button|key"
+            "unknown hid action {action:?}; expected tap|swipe|button|muteswitch|key|orientation|hinge"
         ))),
     }
 }
@@ -5153,18 +5292,20 @@ async fn command_image_cryptex(
     action: &str,
     board_id: u64,
     chip_id: u64,
+    os_major: u64,
 ) -> CoreResult<Value> {
     let ddi = if action == "auto" {
         let base_dir = resolve_client_path(
             invocation,
             &option_value(&invocation.argv, "--basedir").unwrap_or_else(|| "./devimages".into()),
         );
-        find_best_personalized_ddi(&base_dir, board_id, chip_id)?.ok_or_else(|| {
-            CoreError::InvalidArgument(format!(
-                "no compatible personalized Developer Disk Image under {}; expected ddi-*/Restore with a BuildIdentity for BoardId 0x{board_id:x} and ChipID 0x{chip_id:x}",
-                base_dir.display()
-            ))
-        })?
+        find_best_personalized_ddi(&base_dir, board_id, chip_id, os_major)?
+            .ok_or_else(|| {
+                CoreError::InvalidArgument(format!(
+                    "no compatible personalized Developer Disk Image under {}; expected ddi-*/Restore with a BuildIdentity for BoardId 0x{board_id:x} and ChipID 0x{chip_id:x} (a ddi-* built for a newer iOS train than {os_major} is skipped)",
+                    base_dir.display()
+                ))
+            })?
     } else {
         let raw_path = option_value(&invocation.argv, "--path")
             .ok_or_else(|| CoreError::InvalidArgument("image mount requires --path".into()))?;

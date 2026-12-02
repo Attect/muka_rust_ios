@@ -69,6 +69,10 @@ pub enum RsdServiceKind {
     Hid,
     /// CoreDevice `displayservice`（同步 go-ios `7e82aa2` display 媒体流）。
     DisplayService,
+    /// CoreDevice `devicecontrol`（同步 go-ios `99f98ba` 非折叠机方向设置）。
+    DeviceControl,
+    /// CoreDevice `hid.universalhidservice`（同步 go-ios `ce32dae` 解粘方向/铰链）。
+    UniversalHid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +99,8 @@ impl RsdServiceKind {
             Self::ScreenCapture => "com.apple.coredevice.screencaptureservice",
             Self::Hid => "com.apple.coredevice.hid.indigo",
             Self::DisplayService => "com.apple.coredevice.displayservice",
+            Self::DeviceControl => "com.apple.coredevice.devicecontrol",
+            Self::UniversalHid => "com.apple.coredevice.hid.universalhidservice",
         }
     }
 }
